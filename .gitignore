@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+models/
+资料/
+logs/
+.env
+.env.*
+/answer-settings.json
+/InterviewMaster-*.md
