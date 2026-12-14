@@ -10,7 +10,9 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from interviewmaster.answer_settings import AnswerSettings
-from interviewmaster.codex_server import AnswerCancelled, AppServerError, CodexAppServer, CodexModel
+from interviewmaster.codex_server import (
+    INSTRUCTIONS, MEETING_SUMMARY_INSTRUCTIONS, AnswerCancelled, AppServerError, CodexAppServer, CodexModel,
+)
 from interviewmaster.context import NO_INTERVIEW_QUESTION, Evidence, KnowledgeBase, TranscriptLine, looks_like_question
 
 
@@ -204,6 +206,31 @@ class ModelSelectionTests(unittest.TestCase):
         self.assertEqual([turn["threadId"] for turn in turns], ["thread-1", "thread-2"])
         self.assertEqual([turn["input"][0]["text"] for turn in turns], ["first question", "second question"])
 
+    def test_summary_replaces_a_prepared_interview_thread_with_summary_instructions(self):
+        server = CodexAppServer()
+        server._directory = SimpleNamespace(name="scratch")
+        modes = []
+
+        def reply(method, options, **_):
+            if method == "thread/start":
+                modes.append(options["baseInstructions"])
+                return {
+                    "thread": {"id": f"thread-{len(modes)}", "ephemeral": True},
+                    "model": "sol", "approvalPolicy": "never", "sandbox": {"type": "readOnly"},
+                }
+            if method == "turn/start":
+                return {"turn": {"id": "turn-1"}}
+            return {}
+
+        with (patch.object(server, "connect"), patch.object(server, "_request", side_effect=reply),
+              patch.object(server, "_collect", return_value="纪要") as collect):
+            server.prepare(Event(), model="sol", speed="fast")
+            answer, _ = server.answer("会议转写", lambda _text: None, Event(), model="sol", speed="fast",
+                                      meeting_summary=True)
+        self.assertEqual(modes, [INSTRUCTIONS, MEETING_SUMMARY_INSTRUCTIONS])
+        self.assertEqual(collect.call_args.args[0], "thread-2")
+        self.assertEqual(answer, "纪要")
+
 
 class QuestionFilteringTests(unittest.TestCase):
     def test_inferred_question_skip_stays_hidden_throughout_the_stream(self):
@@ -230,6 +257,39 @@ class QuestionFilteringTests(unittest.TestCase):
         self.assertEqual([app.events.get_nowait()[2] for _ in range(4)],
                          ["text", "text", "text", "complete"])
         self.assertTrue(app.events.empty())
+
+    def test_meeting_worker_reads_selected_files_and_streams_a_summary(self):
+        from interviewmaster.ui import InterviewMaster, MeetingSummaryRequest
+
+        app = InterviewMaster.__new__(InterviewMaster)
+        app.summary_jobs = Queue()
+        app.events = SimpleQueue()
+        app.closing = Event()
+        with TemporaryDirectory() as directory:
+            selected = Path(directory) / "议程.md"
+            selected.write_text("讨论测试计划", encoding="utf-8")
+            (selected.parent / "private.txt").write_text("Unselected material", encoding="utf-8")
+            request = MeetingSummaryRequest("发布准备会", "今天确定了测试计划", (selected,), "sol", "fast")
+            app.summary_jobs.put(request)
+            app.summary_jobs.put(None)
+
+            def reply(_prompt, stream, _cancel, **_settings):
+                stream("讨论要点")
+                return "讨论要点：确认测试计划", "sol"
+
+            with patch("interviewmaster.ui.CodexAppServer") as server:
+                answer = server.return_value.answer
+                answer.side_effect = reply
+                app._summary_loop()
+                prompt = json.loads(answer.call_args.args[0].split("\n", 1)[1])
+                self.assertEqual(prompt, {
+                    "会议背景": "发布准备会",
+                    "会议转写": "今天确定了测试计划",
+                    "会议资料": [{"来源": "议程.md", "内容": "讨论测试计划"}],
+                })
+                self.assertEqual(answer.call_args.kwargs, {"model": "sol", "speed": "fast", "meeting_summary": True})
+        self.assertEqual(app.events.get_nowait(), ("meeting_summary", request, "text", "讨论要点"))
+        self.assertEqual(app.events.get_nowait(), ("meeting_summary", request, "complete", ("讨论要点：确认测试计划", "sol")))
 
 
 class ScreenContextTests(unittest.TestCase):
@@ -262,17 +322,144 @@ class ScreenContextTests(unittest.TestCase):
         viewer.yview_moveto(1)
         self.root.update()
 
-    def _open_answer_settings(self):
-        import tkinter as tk
-        from tkinter import ttk
+    def test_copy_transcript_uses_selection_or_current_buffer(self):
+        app = self.app
+        self._fill_transcript()
+        viewer = app.transcript_view
+        app._show_transcript(partial="实时字幕")
+        app.transcript.append(TranscriptLine("test", "ARCHIVED TRANSCRIPT", "12:00:00"))
+        self.assertNotIn("OLD TOP OVERFLOW", app._visible_transcript())
+        with (patch.object(self.root, "clipboard_clear") as clear,
+              patch.object(self.root, "clipboard_append") as append):
+            viewer.tag_add("sel", "end-5c", "end-1c")
+            app.copy_transcript_button.invoke()
+            clear.assert_called_once_with()
+            append.assert_called_once_with("实时字幕")
+            self.assertEqual(app.copy_transcript_button["text"], "已复制")
 
-        self.app.answer_settings_button.invoke()
-        dialog = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
-        widgets = [item for child in dialog.winfo_children() for item in child.winfo_children()]
-        editor = next(item for item in widgets if isinstance(item, tk.Text))
-        checkbox = next(item for item in widgets if isinstance(item, ttk.Checkbutton))
-        save = next(item for item in widgets if isinstance(item, ttk.Button) and item["text"] == "保存")
-        return dialog, editor, checkbox, save
+            viewer.tag_remove("sel", "1.0", "end")
+            app.copy_transcript_button.invoke()
+            copied = append.call_args.args[0]
+            self.assertIn("OLD TOP OVERFLOW", copied)
+            self.assertTrue(copied.endswith("实时字幕"))
+            self.assertNotIn("ARCHIVED TRANSCRIPT", copied)
+
+            app.clear_button.invoke()
+            app.copy_transcript_button.invoke()
+            self.assertEqual(clear.call_count, 2)
+            self.assertEqual(append.call_count, 2)
+            self.assertEqual(app.copy_transcript_button["text"], "暂无文字")
+
+    def test_meeting_summary_uses_all_current_transcript_and_only_joins_answers_when_enabled(self):
+        app = self.app
+        self._fill_transcript()
+        app.transcript.append(TranscriptLine("test", "ARCHIVED TRANSCRIPT", "12:00:00"))
+        panel = app.meeting_panel
+        background = app.meeting_inputs.background_view
+        background.insert("1.0", "发布准备会")
+        self.assertTrue(panel.context_button.instate(["disabled"]))
+        for area in (background, panel.summary_view, app.answer_requirements_view, app.answer_view, app.transcript_view):
+            self.assertIs(area.winfo_toplevel(), self.root)
+            self.assertTrue(area.winfo_viewable())
+
+        with patch.object(app, "_schedule_preparation"), patch.object(app, "_summary_loop"):
+            panel.generate_button.invoke()
+            request = app.summary_jobs.get_nowait()
+            self.assertIn("OLD TOP OVERFLOW", request.transcript)
+            self.assertNotIn("ARCHIVED TRANSCRIPT", request.transcript)
+            self.assertTrue(app._ask("什么时候发布？"))
+            question = app.jobs.get_nowait()
+            self.assertNotIn("会议上下文", question.prompt)
+            app._answer_event(question, "cancelled", "")
+            background.delete("1.0", "end")
+            app._meeting_summary_event(request, "text", "排期")
+            self.assertEqual(panel.summary_view.get("1.0", "end-1c"), "排期")
+            app._meeting_summary_event(request, "complete", ("会上决定周五测试。", "sol"))
+            review_path = self.settings_path.with_name("review.md")
+            with patch("interviewmaster.ui.filedialog.asksaveasfilename", return_value=str(review_path)):
+                app._export()
+            self.assertIn("## 会议总结\n\n会上决定周五测试。", review_path.read_text(encoding="utf-8"))
+            self.assertFalse(panel.use_context.get())
+            self.assertTrue(app._ask("什么时候测试？"))
+            question = app.jobs.get_nowait()
+            self.assertNotIn("会议上下文", question.prompt)
+            app._answer_event(question, "cancelled", "")
+
+            panel.context_button.invoke()
+            self.assertIn("已加入会议总结", app.context_status.get())
+            self.assertTrue(app._ask("什么时候测试？"))
+            question = app.jobs.get_nowait()
+            payload = json.loads(question.prompt.split("\n", 1)[1])
+            self.assertEqual(payload["会议上下文"], {
+                "会议背景": "发布准备会", "会议总结": "会上决定周五测试。",
+            })
+            self.assertNotIn("OLD TOP OVERFLOW", payload["可见转写"])
+            app._answer_event(question, "complete", ("周五测试。", "sol"))
+            panel.context_button.invoke()
+            self.assertFalse(app.recent_answers)
+
+            panel.generate_button.invoke()
+            pending = app.summary_jobs.get_nowait()
+            app.clear_button.invoke()
+            self.assertTrue(pending.cancel.is_set())
+            self.assertTrue(panel.winfo_viewable())
+            self.assertEqual(panel.summary_view.get("1.0", "end-1c"), "")
+            app._meeting_summary_event(pending, "complete", ("旧纪要", "sol"))
+            self.assertIsNone(app.meeting_summary)
+            self.assertTrue(app._ask("新的问题"))
+            self.assertNotIn("会议上下文", app.jobs.get_nowait().prompt)
+            self.assertEqual(len(app.answers), 1)
+
+    def test_auto_summary_schedules_each_minute_and_only_submits_new_finalized_transcript(self):
+        app = self.app
+        app.capture = SimpleNamespace(device=SimpleNamespace(kind="test"), stop=Mock(), is_alive=lambda: False)
+        app.capture_id = 1
+        app.listening = True
+        self.assertTrue(app.meeting_panel.auto_update.get())
+
+        def tick():
+            self.root.after_cancel(app.summary_timer)
+            app._auto_summary_tick()
+
+        with (patch.object(app, "_summary_loop"), patch.object(app, "_schedule_preparation"),
+              patch.object(self.root, "after", wraps=self.root.after) as schedule):
+            app._update_controls()
+            schedule.assert_called_with(60_000, app._auto_summary_tick)
+            app._capture_event(1, "partial", "尚未定稿")
+            tick()
+            self.assertTrue(app.summary_jobs.empty())
+
+            app._capture_event(1, "final", "会议确定了第一项决定。")
+            app._capture_event(1, "partial", "正在识别的句子")
+            tick()
+            first = app.summary_jobs.get_nowait()
+            self.assertIn("第一项决定", first.transcript)
+            self.assertNotIn("正在识别的句子", first.transcript)
+
+            app._capture_event(1, "final", "会议确定了第二项决定。")
+            tick()
+            self.assertTrue(app.summary_jobs.empty())
+            app._meeting_summary_event(first, "complete", ("第一项决定", "sol"))
+            app.meeting_panel.context_button.invoke()
+            self.assertTrue(app._ask("已经决定了什么？"))
+            question = app.jobs.get_nowait()
+            tick()
+            second = app.summary_jobs.get_nowait()
+            self.assertIn("第一项决定", second.transcript)
+            self.assertIn("第二项决定", second.transcript)
+            self.assertIn("第一项决定", question.prompt)
+            app._answer_event(question, "complete", ("第一项决定已经确认。", "sol"))
+            app._meeting_summary_event(second, "complete", ("两项决定已确认", "sol"))
+            self.assertEqual(len(app.recent_answers), 1)
+            tick()
+            self.assertTrue(app.summary_jobs.empty())
+
+            app.meeting_panel.auto_button.invoke()
+            self.assertIsNone(app.summary_timer)
+            app.meeting_panel.auto_button.invoke()
+            self.assertIsNotNone(app.summary_timer)
+            app.toggle_capture()
+            self.assertIsNone(app.summary_timer)
 
     def test_visible_text_and_clear_define_subsequent_payloads(self):
         app = self.app
@@ -356,20 +543,21 @@ class ScreenContextTests(unittest.TestCase):
             following = app.jobs.get_nowait()
             self.assertNotIn("最近问答", json.loads(following.prompt.split("\n", 1)[1]))
 
-    def test_answer_settings_dialog_saves_preferences_and_resets_in_flight_context(self):
+    def test_inline_answer_preferences_save_and_reset_in_flight_context(self):
         app = self.app
         requirements = "准备数据库方向的面试。\n用中文回答，每次给一个例子。"
+        editor = app.answer_requirements_view
+        save = app.save_answer_preferences_button
         with patch.object(app, "_schedule_preparation"):
             self.assertTrue(app._ask("缓存是什么？"))
             first = app.jobs.get_nowait()
             app._answer_event(first, "complete", ("缓存保留可重用的数据。", "sol"))
             self.assertTrue(app._ask("缓存有哪些用途？"))
             pending = app.jobs.get_nowait()
-            dialog, editor, checkbox, save = self._open_answer_settings()
-            self.assertTrue(checkbox.instate(["selected"]))
+            self.assertTrue(app.answer_context_choice.get())
             editor.insert("1.0", requirements)
             save.invoke()
-            self.assertFalse(dialog.winfo_exists())
+            self.assertTrue(editor.winfo_viewable())
             self.assertEqual(AnswerSettings.load(self.settings_path), AnswerSettings(requirements, True))
 
             app._answer_event(pending, "complete", ("旧设置下完成的回答。", "sol"))
@@ -381,9 +569,8 @@ class ScreenContextTests(unittest.TestCase):
             self.assertNotIn("最近问答", payload)
             app._answer_event(current, "complete", ("观察查询延迟和吞吐量。", "sol"))
 
-            _, editor, checkbox, save = self._open_answer_settings()
             self.assertEqual(editor.get("1.0", "end-1c"), requirements)
-            checkbox.invoke()
+            app.answer_context_choice.set(False)
             save.invoke()
             self.assertEqual(AnswerSettings.load(self.settings_path), AnswerSettings(requirements, False))
             self.assertTrue(app._ask("什么是连接池？"))
@@ -443,11 +630,9 @@ class ScreenContextTests(unittest.TestCase):
         self.assertTrue(app.reference_area.winfo_ismapped())
         self.assertEqual(tuple(app.evidence["values"]), ("example.md · 片段 1", "example.md · 片段 2"))
         app.evidence.current(1)
-        app.evidence_button.invoke()
-        popup = next(child for child in self.root.winfo_children() if child.winfo_class() == "Toplevel")
-        viewer = next(widget for child in popup.winfo_children() for widget in child.winfo_children()
-                      if widget.winfo_class() == "Text")
-        self.assertEqual(viewer.get("1.0", "end-1c"), "second excerpt")
+        app.evidence.event_generate("<<ComboboxSelected>>")
+        self.assertIs(app.evidence_view.winfo_toplevel(), self.root)
+        self.assertEqual(app.evidence_view.get("1.0", "end-1c"), "second excerpt")
 
         app.clear_button.invoke()
         self.root.update_idletasks()

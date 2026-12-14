@@ -11,6 +11,9 @@ import re
 DOCUMENT_TYPES = {".txt", ".md", ".pdf", ".docx"}
 NO_INTERVIEW_QUESTION = "[[NO_INTERVIEW_QUESTION]]"
 RECENT_ANSWER_LIMIT = 3
+MAX_MEETING_TRANSCRIPT_LENGTH = 90_000
+MAX_MEETING_BACKGROUND_LENGTH = 4_000
+MAX_MEETING_MATERIAL_LENGTH = 32_000
 TOKEN_PATTERN = re.compile(r"[\u3400-\u9fff]+|[a-z0-9][a-z0-9+#._-]*")
 COMMON_TERMS = frozenset("""
     a an the of to and is are what which why how do does can your you me about with in
@@ -75,6 +78,12 @@ class TranscriptLine:
     source: str
     text: str
     clock: str
+
+
+@dataclass(frozen=True)
+class MeetingSummary:
+    text: str
+    background: str
 
 
 class KnowledgeBase:
@@ -159,8 +168,40 @@ def load_knowledge(directory: Path) -> tuple[KnowledgeBase, int, list[str]]:
     return KnowledgeBase(excerpts), documents, errors
 
 
+def load_meeting_materials(paths: Iterable[Path]) -> list[Evidence]:
+    materials = []
+    remaining = MAX_MEETING_MATERIAL_LENGTH
+    for path in paths:
+        if path.suffix.lower() not in DOCUMENT_TYPES:
+            raise ValueError(f"不支持的会议资料格式 · {path.name}")
+        first = len(materials)
+        try:
+            for location, raw in _document_sections(path):
+                text = raw.strip()
+                if not text:
+                    continue
+                if len(text) > remaining:
+                    raise ValueError(f"会议资料文字合计最多 {MAX_MEETING_MATERIAL_LENGTH:,} 字，请选用相关节选")
+                materials.append(Evidence(path.name + location, text))
+                remaining -= len(text)
+        except Exception as error:
+            raise ValueError(f"读取「{path.name}」时出错 · {error}") from error
+        if len(materials) == first:
+            raise ValueError(f"「{path.name}」没有可提取的文字")
+    return materials
+
+
+def build_meeting_prompt(background: str, transcript: str, materials: Iterable[Evidence]) -> str:
+    data = {
+        "会议背景": background,
+        "会议转写": transcript,
+        "会议资料": [{"来源": item.source, "内容": item.text} for item in materials],
+    }
+    return "整理以下会议纪要。输入为 JSON。\n" + json.dumps(data, ensure_ascii=False)
+
+
 def build_prompt(question: str, visible_transcript: str, *, automatic: bool = False, requirements: str = "",
-                 recent_answers: Iterable[tuple[str, str]] = ()) -> str:
+                 recent_answers: Iterable[tuple[str, str]] = (), meeting: MeetingSummary | None = None) -> str:
     data = {
         "手动问题": question,
         "可见转写": visible_transcript,
@@ -169,6 +210,11 @@ def build_prompt(question: str, visible_transcript: str, *, automatic: bool = Fa
         data["自动提问"] = True
     if requirements:
         data["回答要求"] = requirements
+    if meeting is not None:
+        data["会议上下文"] = {
+            "会议背景": meeting.background,
+            "会议总结": meeting.text,
+        }
     history = []
     for earlier_question, answer in recent_answers:
         turn = {"问题": _limit_context(earlier_question, 400)} if earlier_question else {}

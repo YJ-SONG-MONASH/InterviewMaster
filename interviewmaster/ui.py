@@ -15,14 +15,16 @@ from .answer_settings import ANSWER_SETTINGS_PATH, MAX_REQUIREMENTS_LENGTH, Answ
 from .audio import AudioCapture, AudioDevice, SpeechRecognizer, list_audio_devices
 from .codex_server import AnswerCancelled, AnswerSpeed, AppServerError, CodexAppServer, CodexModel
 from .context import (
-    NO_INTERVIEW_QUESTION, RECENT_ANSWER_LIMIT, Evidence, KnowledgeBase, TranscriptLine, build_prompt,
-    load_knowledge, looks_like_question,
+    MAX_MEETING_BACKGROUND_LENGTH, MAX_MEETING_TRANSCRIPT_LENGTH, NO_INTERVIEW_QUESTION, RECENT_ANSWER_LIMIT,
+    Evidence, KnowledgeBase, MeetingSummary, TranscriptLine, build_meeting_prompt, build_prompt, load_knowledge,
+    load_meeting_materials, looks_like_question,
 )
 from .floating_ball import FloatingBall
+from .meeting_panel import MeetingInputs, MeetingSummaryPanel
 from .models import KNOWLEDGE_DIR
 from .ui_theme import (
-    ANSWER_FONT, BACKGROUND, BORDER, DIM, FIELD, FONT, MUTED, PANEL, SELECTION, TEXT, TRANSCRIPT_FONT,
-    configure_styles, create_app_icon,
+    ANSWER_FONT, BACKGROUND, BORDER, DIM, FONT, MUTED, PANEL, SELECTION, TRANSCRIPT_FONT,
+    configure_styles, create_app_icon, create_text_area,
 )
 
 DEFAULT_MODEL = "Codex 默认"
@@ -31,6 +33,7 @@ FOLLOW_CODEX = "跟随 Codex"
 STANDARD_SPEED = "标准"
 FAST_SPEED = "Fast"
 ULTRAFAST_SPEED = "Ultrafast"
+MEETING_SUMMARY_INTERVAL_MS = 60_000
 SPEED_OPTIONS: dict[str, AnswerSpeed | None] = {
     FOLLOW_CODEX: None, STANDARD_SPEED: "standard", FAST_SPEED: "fast", ULTRAFAST_SPEED: "ultrafast",
 }
@@ -52,6 +55,17 @@ class AnswerRequest:
     retain_in_context: bool = True
 
 
+@dataclass
+class MeetingSummaryRequest:
+    background: str
+    transcript: str
+    materials: tuple[Path, ...]
+    model: str
+    speed: AnswerSpeed | None
+    transcript_count: int = 0
+    cancel: Event = field(default_factory=Event)
+
+
 class InterviewMaster:
     def __init__(self, root: tk.Tk, *, with_floating_ball: bool = False,
                  answer_settings_path: Path = ANSWER_SETTINGS_PATH):
@@ -62,6 +76,8 @@ class InterviewMaster:
         self._restore_zoomed = False
         self.events = SimpleQueue()
         self.jobs = Queue()
+        self.summary_jobs = Queue()
+        self.summary_worker: Thread | None = None
         self.closing = Event()
         self.devices: list[AudioDevice] = []
         self.capture: AudioCapture | None = None
@@ -76,12 +92,17 @@ class InterviewMaster:
         self.recent_answers: deque[tuple[str, str]] = deque(maxlen=RECENT_ANSWER_LIMIT)
         self.excerpts: list[Evidence] = []
         self.active_answer: AnswerRequest | None = None
+        self.active_summary: MeetingSummaryRequest | None = None
+        self.meeting_summary: MeetingSummary | None = None
+        self.summary_timer: str | None = None
+        self.summarized_lines = 0
         self.last_automatic = 0.0
         self.last_question = ""
         self.last_automatic_ignored = False
         self.connecting = False
         self.connected = False
         self.prepare_timer: str | None = None
+        self.copy_feedback_timer: str | None = None
         self.refreshing_devices = False
         self.model_catalog: dict[str, CodexModel] = {}
         self.default_model: str | None = None
@@ -90,7 +111,6 @@ class InterviewMaster:
         self.codex_status = tk.StringVar(value="Codex · 正在连接")
         self.answer_status = tk.StringVar(value="输入问题，或从可见转写生成回答")
         self.context_status = tk.StringVar()
-        self._update_context_status()
         self.knowledge_status = tk.StringVar(value="正在载入资料")
         self.model_name = tk.StringVar(value=os.environ.get("INTERVIEWMASTER_MODEL", "").strip() or DEFAULT_MODEL)
         self.speed_name = tk.StringVar(value=FOLLOW_CODEX)
@@ -112,16 +132,17 @@ class InterviewMaster:
     def _build_window(self, with_floating_ball: bool) -> None:
         root = self.root
         root.title("InterviewMaster")
-        root.geometry("1120x735")
+        max_width, max_height = root.maxsize()
+        root.geometry(f"{min(1240, max_width)}x{min(750, max_height)}")
         root.minsize(850, 620)
         root.configure(background=BACKGROUND)
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(2, weight=1)
+        root.rowconfigure(3, weight=1)
         self.switch_icons = configure_styles(root)
         self.app_icon = create_app_icon(root)
 
         header = ttk.Frame(root)
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 14))
+        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(9, 6))
         ttk.Label(header, image=self.app_icon).pack(side="left", padx=(0, 10))
         ttk.Label(header, text="InterviewMaster", style="Title.TLabel").pack(side="left")
         if with_floating_ball:
@@ -134,10 +155,10 @@ class InterviewMaster:
         self.connection_label.pack(side="right", padx=(12, 8))
 
         settings = self._surface(root)
-        settings.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 13))
+        settings.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 7))
         settings.columnconfigure(0, weight=1)
         generation = ttk.Frame(settings, style="Panel.TFrame")
-        generation.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 7))
+        generation.grid(row=0, column=0, sticky="ew", padx=14, pady=(5, 4))
         generation.columnconfigure(4, weight=1)
         ttk.Label(generation, text="模型", style="Control.TLabel", width=9).grid(row=0, column=0, sticky="w")
         self.model_choice = ttk.Combobox(generation, textvariable=self.model_name,
@@ -155,7 +176,7 @@ class InterviewMaster:
 
         tk.Frame(settings, background=BORDER, height=1).grid(row=1, column=0, padx=14, sticky="ew")
         toolbar = ttk.Frame(settings, style="Panel.TFrame")
-        toolbar.grid(row=2, column=0, sticky="ew", padx=14, pady=(7, 8))
+        toolbar.grid(row=2, column=0, sticky="ew", padx=14, pady=(4, 5))
         toolbar.columnconfigure(1, weight=1)
         ttk.Label(toolbar, text="音频来源", style="Control.TLabel", width=9).grid(row=0, column=0, sticky="w")
         self.device_choice = ttk.Combobox(toolbar, state="readonly", width=18)
@@ -170,58 +191,76 @@ class InterviewMaster:
         ttk.Checkbutton(toolbar, text="置顶", variable=self.on_top, style="Panel.TCheckbutton",
                         command=lambda: root.attributes("-topmost", self.on_top.get())).grid(row=0, column=5)
 
+        forms = ttk.Frame(root)
+        forms.grid(row=2, column=0, padx=24, pady=(0, 7), sticky="ew")
+        forms.columnconfigure(0, weight=1, uniform="forms")
+        forms.columnconfigure(1, weight=1, uniform="forms")
+        self._build_answer_preferences(forms)
+        self.meeting_inputs = MeetingInputs(forms)
+        self.meeting_inputs.grid(row=0, column=1, padx=(6, 0), sticky="nsew")
+
         board = ttk.Frame(root)
-        board.grid(row=2, column=0, padx=24, sticky="nsew")
+        board.grid(row=3, column=0, padx=24, sticky="nsew")
         board.columnconfigure(0, weight=10, uniform="board")
         board.columnconfigure(1, weight=11, uniform="board")
+        board.columnconfigure(2, weight=11, uniform="board")
         board.rowconfigure(0, weight=1)
 
         transcript_panel = self._panel(board, 0, "实时转写")
-        self.clear_button = ttk.Button(transcript_panel, text="清屏", command=self.clear_screen, style="Quiet.TButton")
-        self.clear_button.grid(row=0, column=0, sticky="e", padx=14, pady=(10, 5))
+        transcript_actions = ttk.Frame(transcript_panel, style="Panel.TFrame")
+        transcript_actions.grid(row=0, column=0, sticky="e", padx=12, pady=(5, 4))
+        self.copy_transcript_button = ttk.Button(transcript_actions, text="复制", width=8,
+                                                command=self._copy_transcript, style="Compact.TButton")
+        self.copy_transcript_button.pack(side="left", padx=(0, 6))
+        self.clear_button = ttk.Button(transcript_actions, text="清屏", command=self.clear_screen,
+                                       style="Compact.TButton")
+        self.clear_button.pack(side="left")
         self.capture_label = ttk.Label(transcript_panel, textvariable=self.audio_status, style="Panel.TLabel")
-        self.capture_label.grid(row=1, column=0, sticky="w", padx=15, pady=(0, 10))
+        self.capture_label.grid(row=1, column=0, sticky="w", padx=13, pady=(0, 5))
         transcript_panel.bind("<Configure>", lambda event: self.capture_label.configure(
             wraplength=max(170, event.width - 32)))
-        self.transcript_view = self._text_area(transcript_panel, font=TRANSCRIPT_FONT)
+        self.transcript_view = create_text_area(transcript_panel)
+        self.transcript_view.configure(exportselection=False, inactiveselectbackground=SELECTION)
         self.transcript_view.tag_configure("time", foreground=DIM)
         self.transcript_view.tag_configure("partial", foreground=MUTED)
         self.transcript_view.mark_set("partial_start", "1.0")
         self.transcript_view.mark_gravity("partial_start", "left")
 
         answer_panel = self._panel(board, 1, "回答建议")
-        answer_actions = ttk.Frame(answer_panel, style="Panel.TFrame")
-        answer_actions.grid(row=0, column=0, sticky="e", padx=14, pady=(10, 5))
-        self.answer_settings_button = ttk.Button(answer_actions, text="回答设置", command=self._edit_answer_settings,
-                                                 style="Quiet.TButton")
-        self.answer_settings_button.pack(side="left", padx=(0, 6))
-        self.cancel_button = ttk.Button(answer_actions, text="取消", command=self.cancel_answer, style="Quiet.TButton")
-        self.cancel_button.pack(side="left")
+        answer_panel.grid_configure(padx=(6, 6))
+        self.cancel_button = ttk.Button(answer_panel, text="取消", command=self.cancel_answer, style="Compact.TButton")
+        self.cancel_button.grid(row=0, column=0, sticky="e", padx=12, pady=(5, 4))
         answer_label = ttk.Label(answer_panel, textvariable=self.answer_status, style="Panel.TLabel")
-        answer_label.grid(row=1, column=0, sticky="w", padx=15, pady=(0, 10))
+        answer_label.grid(row=1, column=0, sticky="w", padx=13, pady=(0, 5))
         answer_panel.bind("<Configure>", lambda event: answer_label.configure(
             wraplength=max(170, event.width - 32)))
-        self.answer_view = self._text_area(answer_panel, font=ANSWER_FONT)
+        self.answer_view = create_text_area(answer_panel, font=ANSWER_FONT)
         self.reference_area = ttk.Frame(answer_panel, style="Panel.TFrame")
-        self.reference_area.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
+        self.reference_area.grid(row=3, column=0, padx=14, pady=(0, 7), sticky="ew")
         self.reference_area.grid_remove()
-        self.reference_area.columnconfigure(1, weight=1)
-        ttk.Label(self.reference_area, text="本地相关资料", style="Panel.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, 10),
+        self.reference_area.columnconfigure(0, weight=1)
+        evidence_header = ttk.Frame(self.reference_area, style="Panel.TFrame")
+        evidence_header.grid(row=0, column=0, sticky="ew")
+        ttk.Label(evidence_header, text="本地资料", style="Panel.TLabel").pack(side="left", padx=(0, 7))
+        self.evidence = ttk.Combobox(evidence_header, state="readonly", width=10, style="Compact.TCombobox")
+        self.evidence.pack(side="left", fill="x", expand=True)
+        self.evidence.bind("<<ComboboxSelected>>", self._show_selected_excerpt)
+        self.evidence_view = create_text_area(self.reference_area, font=FONT)
+        self.evidence_view.configure(height=2, pady=4, spacing1=0, spacing3=2)
+        self.evidence_view.master.grid_configure(padx=0, pady=(5, 0))
+
+        self.meeting_panel = MeetingSummaryPanel(
+            board, generate=self._generate_meeting_summary, cancel=self._cancel_meeting_summary,
+            context_changed=self._reset_recent_answers, auto_changed=self._toggle_auto_summary,
         )
-        self.evidence = ttk.Combobox(self.reference_area, state="readonly", width=15)
-        self.evidence.grid(row=0, column=1, sticky="ew")
-        self.evidence_button = ttk.Button(self.reference_area, text="查看片段", command=self._view_excerpt,
-                                          style="Quiet.TButton")
-        self.evidence_button.grid(row=0, column=2, sticky="e", padx=(7, 0))
-        self.evidence.bind("<Return>", lambda _event: self._view_excerpt())
+        self.meeting_panel.grid(row=0, column=2, padx=(6, 0), sticky="nsew")
 
         question_bar = self._surface(root)
-        question_bar.grid(row=3, column=0, sticky="ew", padx=24, pady=(12, 5))
+        question_bar.grid(row=4, column=0, sticky="ew", padx=24, pady=(9, 5))
         question_bar.columnconfigure(1, weight=1)
         ttk.Label(question_bar, text="手动提问", style="Control.TLabel").grid(row=0, column=0, padx=(14, 10))
         self.question = ttk.Entry(question_bar, font=TRANSCRIPT_FONT)
-        self.question.grid(row=0, column=1, sticky="ew", pady=9)
+        self.question.grid(row=0, column=1, sticky="ew", pady=5)
         self.question.bind("<Return>", self._submit_question)
         self.ask_button = ttk.Button(question_bar, text="生成回答", style="Primary.TButton",
                                      command=self._submit_question)
@@ -231,22 +270,47 @@ class InterviewMaster:
         self.ask_latest_button.grid(row=0, column=3, padx=(0, 12))
 
         tools = ttk.Frame(root)
-        tools.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 6))
+        tools.grid(row=5, column=0, sticky="ew", padx=24, pady=(0, 7))
+        ttk.Button(tools, text="导出复盘", command=self._export, style="Compact.TButton").pack(side="right")
         self.index_button = ttk.Button(tools, text="重建索引", command=self._index_knowledge, style="Ghost.TButton")
         ttk.Button(tools, text="打开资料目录", command=self._open_knowledge, style="Ghost.TButton").pack(side="left")
         self.index_button.pack(side="left", padx=(1, 6))
         ttk.Label(tools, textvariable=self.knowledge_status, style="Muted.TLabel").pack(side="left")
-        ttk.Button(tools, text="导出复盘", command=self._export, style="Quiet.TButton").pack(side="right")
-        ttk.Label(root, textvariable=self.context_status,
-                  style="Muted.TLabel").grid(row=5, column=0, sticky="w", padx=26, pady=(0, 13))
+        ttk.Label(tools, textvariable=self.context_status, style="Muted.TLabel").pack(
+            side="left", padx=(12, 4), fill="x", expand=True,
+        )
         self.codex_status.trace_add("write", self._refresh_status_colors)
         self.audio_status.trace_add("write", self._refresh_status_colors)
         self._refresh_status_colors()
         root.bind("<F8>", lambda _event: self.toggle_capture())
         root.bind("<F9>", lambda _event: self._ask())
         root.bind("<Escape>", lambda _event: self.cancel_answer())
+        self._update_context_status()
         self._update_controls()
         self.question.focus_set()
+
+    def _build_answer_preferences(self, parent: ttk.Frame) -> None:
+        panel = self._panel(parent, 0, "回答要求")
+        actions = ttk.Frame(panel, style="Panel.TFrame")
+        actions.grid(row=0, column=0, sticky="e", padx=12, pady=(4, 3))
+        self.answer_preferences_status = tk.StringVar()
+        ttk.Label(actions, textvariable=self.answer_preferences_status, style="Panel.TLabel").pack(
+            side="left", padx=(0, 6),
+        )
+        self.answer_context_choice = tk.BooleanVar(value=self.answer_settings.continue_context)
+        ttk.Checkbutton(actions, text=f"延续 {RECENT_ANSWER_LIMIT} 轮问答", variable=self.answer_context_choice,
+                        command=lambda: self.answer_preferences_status.set("待保存"),
+                        style="Panel.TCheckbutton").pack(side="left", padx=(0, 6))
+        self.save_answer_preferences_button = ttk.Button(
+            actions, text="保存", command=self._save_answer_preferences, style="Compact.TButton",
+        )
+        self.save_answer_preferences_button.pack(side="left")
+        self.answer_requirements_view = create_text_area(panel, font=FONT, editable=True)
+        self.answer_requirements_view.configure(height=2, pady=4, spacing1=0, spacing3=2)
+        self.answer_requirements_view.master.grid_configure(pady=(0, 7))
+        self.answer_requirements_view.insert("1.0", self.answer_settings.requirements)
+        self.answer_requirements_view.edit_modified(False)
+        self.answer_requirements_view.bind("<<Modified>>", self._show_unsaved_answer_preferences)
 
     @staticmethod
     def _surface(parent: tk.Misc) -> tk.Frame:
@@ -259,7 +323,7 @@ class InterviewMaster:
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(2, weight=1)
         ttk.Label(panel, text=title, style="Section.TLabel").grid(
-            row=0, column=0, sticky="w", padx=15, pady=(12, 6),
+            row=0, column=0, sticky="w", padx=13, pady=(6, 4),
         )
         return panel
 
@@ -284,28 +348,6 @@ class InterviewMaster:
         if self.floating_ball is not None:
             self.floating_ball.set_recording(recording)
 
-    @staticmethod
-    def _text_area(parent: tk.Misc, *, font: tuple = TRANSCRIPT_FONT, editable: bool = False) -> tk.Text:
-        body = tk.Frame(parent, background=FIELD, highlightthickness=1, highlightbackground=BORDER)
-        body.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 13))
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure(0, weight=1)
-        widget = tk.Text(body, state="normal" if editable else "disabled", wrap="char",
-                         width=1, height=1, font=font, undo=editable, insertbackground=TEXT,
-                         background=FIELD, foreground=TEXT, padx=13, pady=11, spacing1=1, spacing3=6,
-                         relief="flat", borderwidth=0, highlightthickness=0, selectbackground=SELECTION)
-        scrollbar = ttk.Scrollbar(body, orient="vertical", command=widget.yview, style="Reading.Vertical.TScrollbar")
-
-        def update_scrollbar(first: str, last: str) -> None:
-            scrollbar.set(first, last)
-            fits = float(first) == 0 and float(last) == 1
-            scrollbar.state(("disabled",) if fits else ("!disabled",))
-
-        widget.configure(yscrollcommand=update_scrollbar)
-        widget.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        return widget
-
     def _update_controls(self) -> None:
         available = self.capture is None and bool(self.devices) and not self.refreshing_devices
         self.capture_button.configure(text="停止采音" if self.listening else "开始采音",
@@ -314,13 +356,18 @@ class InterviewMaster:
         updating_audio = self.capture is not None or self.refreshing_devices
         self.device_choice.configure(state="disabled" if updating_audio else "readonly")
         self.device_refresh.configure(state="disabled" if updating_audio else "normal")
-        self.connect_button.configure(state="disabled" if self.connecting or self.active_answer else "normal")
         busy = self.active_answer is not None
+        self.connect_button.configure(state="disabled" if self.connecting or busy else "normal")
         self.ask_button.configure(state="disabled" if busy else "normal")
         self.ask_latest_button.configure(state="disabled" if busy else "normal")
-        self.cancel_button.configure(state="normal" if busy and not self.active_answer.cancel.is_set()
-                                     else "disabled")
-        self.evidence_button.configure(state="normal" if self.excerpts else "disabled")
+        can_cancel = self.active_answer is not None and not self.active_answer.cancel.is_set()
+        self.cancel_button.configure(state="normal" if can_cancel else "disabled")
+        summary = self.active_summary
+        self.meeting_panel.update_controls(
+            busy=summary is not None, can_cancel=summary is not None and not summary.cancel.is_set(),
+            has_summary=self.meeting_summary is not None,
+        )
+        self._update_auto_summary_schedule()
 
     def _refresh_devices(self) -> None:
         if self.capture is not None or self.refreshing_devices:
@@ -392,7 +439,7 @@ class InterviewMaster:
             elapsed = monotonic() - self.last_automatic
             repeat = normalized == self.last_question and elapsed < 25
             if (following_live and self.automatic.get() and self.active_answer is None
-                    and looks_like_question(content, allow_follow_up=bool(self.recent_answers))
+                    and looks_like_question(content, allow_follow_up=bool(self.recent_answers or self._meeting_context()))
                     and (elapsed >= 8 or self.last_automatic_ignored) and not repeat):
                 if self._ask(automatic=True):
                     self.last_automatic = monotonic()
@@ -451,6 +498,29 @@ class InterviewMaster:
             last = viewer.index(f"{last} - 1 display lines display linestart")
         return viewer.get(first, f"{last} display lineend").strip()
 
+    def _copy_transcript(self) -> None:
+        viewer = self.transcript_view
+        if viewer.tag_ranges("sel"):
+            text = viewer.get("sel.first", "sel.last")
+        else:
+            text = viewer.get("1.0", "end-1c")
+        if not text.strip():
+            self._set_copy_feedback("暂无文字")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+        except tk.TclError:
+            self._set_copy_feedback("复制失败")
+        else:
+            self._set_copy_feedback("已复制")
+
+    def _set_copy_feedback(self, message: str = "") -> None:
+        if self.copy_feedback_timer is not None:
+            self.root.after_cancel(self.copy_feedback_timer)
+        self.copy_transcript_button.configure(text=message or "复制")
+        self.copy_feedback_timer = self.root.after(1400, self._set_copy_feedback) if message else None
+
     def clear_screen(self) -> None:
         self.finishing_capture = False
         if self.listening and self.capture is not None:
@@ -461,6 +531,15 @@ class InterviewMaster:
         if self.active_answer is not None:
             self.active_answer.cancel.set()
             self.active_answer = None
+        if self.active_summary is not None:
+            self.active_summary.cancel.set()
+            self.active_summary = None
+        self.meeting_summary = None
+        self.summarized_lines = len(self.transcript)
+        self.meeting_inputs.clear()
+        self.meeting_panel.use_context.set(False)
+        self._replace_text(self.meeting_panel.summary_view, "")
+        self.meeting_panel.reset_status()
         self.recent_answers.clear()
         self._update_context_status()
         self.last_automatic = 0.0
@@ -468,12 +547,10 @@ class InterviewMaster:
         self.last_automatic_ignored = False
         self._replace_text(self.transcript_view, "")
         self.transcript_view.mark_set("partial_start", "1.0")
+        self._set_copy_feedback()
         self._replace_text(self.answer_view, "")
         self.question.delete(0, "end")
         self._show_excerpts([])
-        for window in self.root.winfo_children():
-            if isinstance(window, tk.Toplevel) and window is not self.floating_ball:
-                window.destroy()
         self.answer_status.set("已清屏，可以输入问题或等待新转写")
         self._update_controls()
         self._schedule_preparation()
@@ -497,21 +574,10 @@ class InterviewMaster:
 
         Thread(target=index, name="InterviewMaster knowledge", daemon=True).start()
 
-    def _view_excerpt(self) -> None:
-        if not self.excerpts or self.closing.is_set():
-            return
-        number = max(self.evidence.current(), 0)
-        excerpt = self.excerpts[number]
-        window = tk.Toplevel(self.root, background=PANEL)
-        window.title(excerpt.source)
-        window.geometry("620x350")
-        window.transient(self.root)
-        window.columnconfigure(0, weight=1)
-        window.rowconfigure(2, weight=1)
-        ttk.Label(window, text=excerpt.source, style="Section.TLabel", wraplength=590).grid(
-            row=0, column=0, sticky="w", padx=14, pady=12,
-        )
-        self._replace_text(self._text_area(window), excerpt.text)
+    def _show_selected_excerpt(self, _event=None) -> None:
+        index = self.evidence.current()
+        if 0 <= index < len(self.excerpts):
+            self._replace_text(self.evidence_view, self.excerpts[index].text)
 
     def _connect(self) -> None:
         if self.connecting or self.active_answer is not None or self.closing.is_set():
@@ -557,66 +623,99 @@ class InterviewMaster:
         selection = (self._selected_model(), SPEED_OPTIONS[self.speed_name.get()])
         self.jobs.put(selection)
 
+    def _update_auto_summary_schedule(self) -> None:
+        enabled = self.listening and self.meeting_panel.auto_update.get() and not self.closing.is_set()
+        if enabled and self.summary_timer is None:
+            self.summary_timer = self.root.after(MEETING_SUMMARY_INTERVAL_MS, self._auto_summary_tick)
+        elif not enabled and self.summary_timer is not None:
+            self.root.after_cancel(self.summary_timer)
+            self.summary_timer = None
+
+    def _toggle_auto_summary(self) -> None:
+        self._update_auto_summary_schedule()
+        if self.active_summary is None and self.meeting_summary is None:
+            self.meeting_panel.reset_status()
+
+    def _auto_summary_tick(self) -> None:
+        self.summary_timer = None
+        self._update_auto_summary_schedule()
+        if self.summary_timer is not None and len(self.transcript) > self.summarized_lines:
+            self._generate_meeting_summary(automatic=True)
+
+    def _generate_meeting_summary(self, *, automatic: bool = False) -> None:
+        if self.active_summary is not None or self.closing.is_set():
+            return
+        panel = self.meeting_panel
+        end = "partial_start" if automatic else "end-1c"
+        transcript = self.transcript_view.get("1.0", end).strip()
+        background = self.meeting_inputs.background_view.get("1.0", "end-1c").strip()
+        if not transcript:
+            panel.status.set("请先采集会议转写")
+            return
+        if len(transcript) > MAX_MEETING_TRANSCRIPT_LENGTH:
+            panel.status.set(f"当前转写超过 {MAX_MEETING_TRANSCRIPT_LENGTH:,} 字，请分段总结")
+            return
+        if len(background) > MAX_MEETING_BACKGROUND_LENGTH:
+            panel.status.set(f"会议背景最多 {MAX_MEETING_BACKGROUND_LENGTH:,} 字")
+            return
+
+        request = MeetingSummaryRequest(
+            background, transcript, self.meeting_inputs.materials, self._selected_model(),
+            SPEED_OPTIONS[self.speed_name.get()], transcript_count=len(self.transcript),
+        )
+        self.active_summary = request
+        panel.status.set("正在自动更新纪要…" if automatic else "正在生成会议纪要…")
+        self._update_controls()
+        if self.summary_worker is None:
+            self.summary_worker = Thread(target=self._summary_loop, name="InterviewMaster meeting", daemon=True)
+            self.summary_worker.start()
+        self.summary_jobs.put(request)
+
+    def _cancel_meeting_summary(self) -> None:
+        if self.active_summary is not None:
+            self.active_summary.cancel.set()
+            self.meeting_panel.status.set("正在取消总结")
+            self._update_controls()
+
+    def _meeting_context(self) -> MeetingSummary | None:
+        return self.meeting_summary if self.meeting_panel.use_context.get() else None
+
     def _update_context_status(self) -> None:
         if self.answer_settings.continue_context:
             scope = f"延续问答 · {len(self.recent_answers)}/{RECENT_ANSWER_LIMIT} 轮"
         else:
-            scope = "问答上下文已关闭"
-        self.context_status.set(f"本机转写 · 转写只取可见文字   |   {scope}")
+            scope = "历史问答已关闭"
+        if self._meeting_context() is not None:
+            scope += " · 已加入会议总结"
+        self.context_status.set(f"问答引用可见转写  |  {scope}")
 
-    def _edit_answer_settings(self) -> None:
-        window = tk.Toplevel(self.root, background=PANEL)
-        window.title("回答设置")
-        window.geometry("560x350")
-        window.minsize(480, 330)
-        window.transient(self.root)
-        window.columnconfigure(0, weight=1)
-        window.rowconfigure(2, weight=1)
+    def _reset_recent_answers(self) -> None:
+        self.recent_answers.clear()
+        if self.active_answer is not None:
+            self.active_answer.retain_in_context = False
+        self._update_context_status()
 
-        ttk.Label(window, text="回答要求", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w", padx=15, pady=(14, 5),
-        )
-        ttk.Label(window, text="可填写面试领域、个人背景和表达偏好。已保存的要求会随每次提问发送给 Codex。",
-                  style="Panel.TLabel", wraplength=440).grid(row=1, column=0, sticky="w", padx=15, pady=(0, 10))
-        editor = self._text_area(window, editable=True)
-        editor.insert("1.0", self.answer_settings.requirements)
+    def _show_unsaved_answer_preferences(self, _event=None) -> None:
+        if self.answer_requirements_view.edit_modified():
+            self.answer_requirements_view.edit_modified(False)
+            self.answer_preferences_status.set("待保存")
 
-        options = ttk.Frame(window, style="Panel.TFrame")
-        options.grid(row=3, column=0, sticky="ew", padx=15)
-        continue_context = tk.BooleanVar(window, value=self.answer_settings.continue_context)
-        ttk.Checkbutton(options, text=f"延续最近 {RECENT_ANSWER_LIMIT} 轮问答", variable=continue_context,
-                        style="Panel.TCheckbutton").pack(side="left")
-        ttk.Label(options, text="清屏或更改设置会重置问答上下文", style="Panel.TLabel").pack(side="right")
-
-        actions = ttk.Frame(window, style="Panel.TFrame")
-        actions.grid(row=4, column=0, sticky="ew", padx=15, pady=(8, 13))
-        error = tk.StringVar(window)
-        ttk.Label(actions, textvariable=error, style="PanelAlert.TLabel").pack(side="left", fill="x", expand=True)
-
-        def save() -> None:
-            requirements = editor.get("1.0", "end-1c").strip()
-            if len(requirements) > MAX_REQUIREMENTS_LENGTH:
-                error.set(f"回答要求最多 {MAX_REQUIREMENTS_LENGTH:,} 字")
-                return
-            updated = AnswerSettings(requirements, continue_context.get())
-            try:
-                updated.save(self.answer_settings_path)
-            except OSError as save_error:
-                messagebox.showerror("保存回答设置失败", str(save_error), parent=window)
-                return
-            if updated != self.answer_settings:
-                self.answer_settings = updated
-                self.recent_answers.clear()
-                if self.active_answer is not None:
-                    self.active_answer.retain_in_context = False
-                self._update_context_status()
-            window.destroy()
-
-        ttk.Button(actions, text="保存", command=save, style="Primary.TButton").pack(side="right")
-        ttk.Button(actions, text="取消", command=window.destroy, style="Quiet.TButton").pack(side="right", padx=(0, 7))
-        window.bind("<Escape>", lambda _event: window.destroy())
-        window.grab_set()
-        editor.focus_set()
+    def _save_answer_preferences(self) -> None:
+        requirements = self.answer_requirements_view.get("1.0", "end-1c").strip()
+        if len(requirements) > MAX_REQUIREMENTS_LENGTH:
+            self.answer_preferences_status.set(f"回答要求最多 {MAX_REQUIREMENTS_LENGTH:,} 字")
+            return
+        updated = AnswerSettings(requirements, self.answer_context_choice.get())
+        try:
+            updated.save(self.answer_settings_path)
+        except OSError as error:
+            messagebox.showerror("保存回答设置失败", str(error), parent=self.root)
+            return
+        if updated != self.answer_settings:
+            self.answer_settings = updated
+            self._reset_recent_answers()
+        self.answer_requirements_view.edit_modified(False)
+        self.answer_preferences_status.set("已保存")
 
     def _submit_question(self, _event=None) -> str:
         question = self.question.get().strip()
@@ -642,7 +741,7 @@ class InterviewMaster:
         settings = self.answer_settings
         prompt = build_prompt(
             question, visible, automatic=automatic, requirements=settings.requirements,
-            recent_answers=self.recent_answers if settings.continue_context else (),
+            recent_answers=self.recent_answers if settings.continue_context else (), meeting=self._meeting_context(),
         )
         self.active_answer = AnswerRequest(
             label, prompt, excerpts, automatic, explicit_question=bool(question),
@@ -671,9 +770,11 @@ class InterviewMaster:
         self.evidence.configure(values=labels)
         if excerpts:
             self.evidence.current(0)
+            self._show_selected_excerpt()
             self.reference_area.grid()
         else:
             self.evidence.set("")
+            self._replace_text(self.evidence_view, "")
             self.reference_area.grid_remove()
 
     @staticmethod
@@ -722,19 +823,23 @@ class InterviewMaster:
                             pass
                     continue
 
+                infer_question = not job.explicit_question
+
                 def stream(text: str):
                     visible = text.lstrip()
                     if not visible:
                         return
-                    if not job.explicit_question and (
+                    if infer_question and (
                         NO_INTERVIEW_QUESTION.startswith(visible) or visible.startswith(NO_INTERVIEW_QUESTION)
                     ):
                         return
                     self.events.put(("answer", job, "text", text))
 
                 try:
+                    if job.cancel.is_set():
+                        raise AnswerCancelled()
                     text, model = server.answer(job.prompt, stream, job.cancel, model=job.model, speed=job.speed)
-                    if not job.explicit_question and text.lstrip().startswith(NO_INTERVIEW_QUESTION):
+                    if infer_question and text.lstrip().startswith(NO_INTERVIEW_QUESTION):
                         self.events.put(("answer", job, "ignored", model))
                     else:
                         self.events.put(("answer", job, "complete", (text, model)))
@@ -744,6 +849,67 @@ class InterviewMaster:
                     self.events.put(("answer", job, "error", str(error)))
         finally:
             server.close()
+
+    def _summary_loop(self) -> None:
+        server = CodexAppServer()
+        catalog_loaded = False
+        try:
+            while not self.closing.is_set():
+                request = self.summary_jobs.get()
+                if request is None or self.closing.is_set():
+                    break
+                try:
+                    if request.cancel.is_set():
+                        raise AnswerCancelled()
+                    materials = load_meeting_materials(request.materials)
+                    prompt = build_meeting_prompt(request.background, request.transcript, materials)
+                    if not catalog_loaded:
+                        try:
+                            server.list_models(request.cancel)
+                        except AppServerError:
+                            pass
+                        else:
+                            catalog_loaded = True
+                    result = server.answer(
+                        prompt, lambda text: self.events.put(("meeting_summary", request, "text", text)),
+                        request.cancel, model=request.model, speed=request.speed, meeting_summary=True,
+                    )
+                    self.events.put(("meeting_summary", request, "complete", result))
+                except AnswerCancelled:
+                    self.events.put(("meeting_summary", request, "cancelled", ""))
+                except Exception as error:
+                    self.events.put(("meeting_summary", request, "error", str(error)))
+        finally:
+            server.close()
+
+    def _set_connected_model(self, model: str, speed: AnswerSpeed | None) -> None:
+        self.connected = True
+        speed_label = SPEED_LABELS.get(speed)
+        suffix = f" · {speed_label}" if speed_label else ""
+        self.codex_status.set(f"Codex · {model}{suffix}")
+
+    def _meeting_summary_event(self, request: MeetingSummaryRequest, kind: str, content) -> None:
+        if request is not self.active_summary:
+            return
+        panel = self.meeting_panel
+        if kind == "text":
+            if not request.cancel.is_set():
+                self._replace_text(panel.summary_view, content)
+            return
+        self.active_summary = None
+        if request.cancel.is_set() or kind == "cancelled":
+            panel.status.set("总结已取消")
+        elif kind == "error":
+            panel.status.set(content)
+        else:
+            text, _ = content
+            self.meeting_summary = MeetingSummary(text, request.background)
+            self.summarized_lines = request.transcript_count
+            panel.status.set(f"更新于 {datetime.now():%H:%M:%S}")
+            self._update_context_status()
+        text = self.meeting_summary.text if self.meeting_summary is not None else ""
+        self._replace_text(panel.summary_view, text)
+        self._update_controls()
 
     def _answer_event(self, request: AnswerRequest, kind: str, content) -> None:
         if request is not self.active_answer:
@@ -768,10 +934,7 @@ class InterviewMaster:
             self.answer_status.set(content)
         else:
             model = content if kind == "ignored" else content[1]
-            self.connected = True
-            speed_label = SPEED_LABELS.get(request.speed)
-            suffix = f" · {speed_label}" if speed_label else ""
-            self.codex_status.set(f"Codex · {model}{suffix}")
+            self._set_connected_model(model, request.speed)
             if kind == "ignored":
                 if request.automatic:
                     self.last_automatic_ignored = True
@@ -805,6 +968,8 @@ class InterviewMaster:
                 self._capture_event(*payload)
             elif kind == "answer":
                 self._answer_event(*payload)
+            elif kind == "meeting_summary":
+                self._meeting_summary_event(*payload)
             elif kind == "connection":
                 self.connecting = False
                 error, catalog, default_model = payload
@@ -847,11 +1012,12 @@ class InterviewMaster:
                 self.knowledge_status.set(f"{documents} 份资料" + (f" · 跳过 {len(errors)} 份" if errors else ""))
                 self.index_button.configure(state="normal")
         if not self.closing.is_set():
-            self.root.after(15 if self.active_answer is not None else 45, self._poll)
+            producing_text = self.active_answer is not None or self.active_summary is not None
+            self.root.after(15 if producing_text else 45, self._poll)
 
     def _export(self) -> None:
-        if not self.transcript and not self.answers:
-            self.answer_status.set("暂无可导出的转写或回答")
+        if not self.transcript and not self.answers and self.meeting_summary is None:
+            self.answer_status.set("暂无可导出的内容")
             return
         path = filedialog.asksaveasfilename(
             parent=self.root, title="导出复盘", defaultextension=".md",
@@ -862,6 +1028,8 @@ class InterviewMaster:
             return
         text = ["# InterviewMaster 复盘", "", "## 转写", ""]
         text.extend(f"- {line.clock} · {line.source} · {line.text}" for line in self.transcript)
+        if self.meeting_summary is not None:
+            text.extend(("", "## 会议总结", "", self.meeting_summary.text))
         text.extend(("", "## 回答", ""))
         for number, (question, answer, excerpts) in enumerate(self.answers, 1):
             text.extend((f"### {number}. {question}", "", answer, ""))
@@ -898,12 +1066,17 @@ class InterviewMaster:
             return
         self.closing.set()
         self.finishing_capture = False
+        self._set_copy_feedback()
         self._schedule_preparation()
+        self._update_auto_summary_schedule()
         if self.capture is not None:
             self.capture.stop()
         if self.active_answer is not None:
             self.active_answer.cancel.set()
+        if self.active_summary is not None:
+            self.active_summary.cancel.set()
         self.jobs.put(None)
+        self.summary_jobs.put(None)
         if self.floating_ball is not None:
             self.floating_ball.destroy()
             self.floating_ball = None
@@ -911,7 +1084,8 @@ class InterviewMaster:
         self._finish_close()
 
     def _finish_close(self) -> None:
-        if self.worker.is_alive() or (self.capture is not None and self.capture.is_alive()):
+        summary_running = self.summary_worker is not None and self.summary_worker.is_alive()
+        if self.worker.is_alive() or summary_running or (self.capture is not None and self.capture.is_alive()):
             self.root.after(45, self._finish_close)
         else:
             self.root.destroy()

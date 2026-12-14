@@ -24,6 +24,28 @@ TRANSCRIPT_FONT = ("Microsoft YaHei UI", 11)
 ANSWER_FONT = ("Microsoft YaHei UI", 12)
 
 
+def create_text_area(parent: tk.Misc, *, font: tuple = TRANSCRIPT_FONT, editable: bool = False) -> tk.Text:
+    body = tk.Frame(parent, background=FIELD, highlightthickness=1, highlightbackground=BORDER)
+    body.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 13))
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+    widget = tk.Text(body, state="normal" if editable else "disabled", wrap="char",
+                     width=1, height=1, font=font, undo=editable, insertbackground=TEXT,
+                     background=FIELD, foreground=TEXT, padx=13, pady=8, spacing1=1, spacing3=6,
+                     relief="flat", borderwidth=0, highlightthickness=0, selectbackground=SELECTION)
+    scrollbar = ttk.Scrollbar(body, orient="vertical", command=widget.yview, style="Reading.Vertical.TScrollbar")
+
+    def update_scrollbar(first: str, last: str) -> None:
+        scrollbar.set(first, last)
+        fits = float(first) == 0 and float(last) == 1
+        scrollbar.state(("disabled",) if fits else ("!disabled",))
+
+    widget.configure(yscrollcommand=update_scrollbar)
+    widget.grid(row=0, column=0, sticky="nsew")
+    scrollbar.grid(row=0, column=1, sticky="ns")
+    return widget
+
+
 def configure_styles(root: tk.Tk) -> tuple[tk.PhotoImage, tk.PhotoImage]:
     style = ttk.Style(root)
     style.theme_use("clam")
@@ -47,6 +69,7 @@ def configure_styles(root: tk.Tk) -> tuple[tk.PhotoImage, tk.PhotoImage]:
     for name, fill, hover, edge, color, padding in (
         ("TButton", "#1A2839", "#24374B", BORDER, TEXT, (12, 6)),
         ("Quiet.TButton", "#1A2839", "#26394D", "#34465C", MUTED, (9, 4)),
+        ("Compact.TButton", "#1A2839", "#26394D", "#34465C", MUTED, (7, 2)),
         ("Ghost.TButton", BACKGROUND, "#1A2839", BACKGROUND, MUTED, (8, 4)),
         ("Capture.TButton", "#1C3838", "#254A47", "#365F58", ACCENT, (13, 6)),
         ("Recording.TButton", "#3B2C35", "#4B3540", "#6B434B", ALERT, (13, 6)),
@@ -63,6 +86,7 @@ def configure_styles(root: tk.Tk) -> tuple[tk.PhotoImage, tk.PhotoImage]:
             lightcolor=[("disabled", "#26354A"), ("focus", FOCUS), ("active", edge)],
             darkcolor=[("disabled", "#26354A"), ("focus", FOCUS), ("active", edge)],
         )
+    style.configure("Compact.TButton", font=SMALL_FONT)
 
     field_colors = {
         "background": FIELD, "fieldbackground": FIELD, "foreground": TEXT, "insertcolor": TEXT,
@@ -71,6 +95,7 @@ def configure_styles(root: tk.Tk) -> tuple[tk.PhotoImage, tk.PhotoImage]:
     }
     style.configure("TEntry", **field_colors, padding=(10, 7))
     style.configure("TCombobox", **field_colors, arrowcolor=MUTED, arrowsize=12, padding=(9, 5))
+    style.configure("Compact.TCombobox", padding=(6, 2), font=SMALL_FONT)
     for name in ("TEntry", "TCombobox"):
         style.map(
             name, fieldbackground=[("disabled", "#182434"), ("!disabled", FIELD)],
